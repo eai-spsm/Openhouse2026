@@ -4,20 +4,20 @@ import time
 # Orientation: battery = North (front), Raspberry Pi = South (back)
 
 # Board 1 - Left side
-ENA_L = 12  # enables IN1/IN2
-ENB_L = 18  # enables IN3/IN4
-IN1 = 4
-IN2 = 17
-IN3 = 27
-IN4 = 22
+ENA_L = 21  # enables IN1/IN2
+ENB_L = 20  # enables IN3/IN4
+IN1 = 16
+IN2 = 12
+IN3 = 1
+IN4 = 7
 
 # Board 2 - Right side
-ENA_R = 13  # enables IN5/IN6
-ENB_R = 23  # enables IN7/IN8
-IN5 = 5
-IN6 = 6
-IN7 = 19
-IN8 = 26
+ENA_R = 8  # enables IN5/IN6
+ENB_R = 25  # enables IN7/IN8
+IN5 = 24
+IN6 = 23
+IN7 = 18
+IN8 = 15
 
 # Ultrasonic (HC-SR04)
 TRIG = 10
@@ -33,7 +33,7 @@ OBSTACLE_CM = 15  # minimum clearance before forward drive is blocked
 # If a wheel drives backward when told to go forward, it's physically wired
 # backward. Use MecanumDrive.test_wheel("fl"/"fr"/"rl"/"rr") to find which
 # one, then flip its flag here.
-WHEEL_INVERT = {"fl": False, "fr": False, "rl": False, "rr": True}
+WHEEL_INVERT = {"fl": False, "fr": True, "rl": False, "rr": True}
 
 # If strafing drifts at an angle or spins instead of going straight sideways,
 # the wheels aren't spinning at exactly matched speeds even at the same duty

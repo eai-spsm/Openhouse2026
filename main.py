@@ -1,333 +1,166 @@
-import signal
+import sys
+import termios
 import time
-
-import cv2
-import RPi.GPIO as GPIO
+import tty
+import select
 
 from guidance import GuidedDrive
-from perception import get_masks, find_goal_gap, ball_angle_offset, ball_center
-
-# Single entry point: camera + perception + drive state machine, all in
-# one file. Perception is deliberately just HSV color
-# (perception/color_segment.py: get_masks/ball_center/ball_angle_offset/
-# find_goal_gap) - no YOLO, no ArUco, no separate detector modules. That
-# color-only approach is what's actually been working well; everything
-# else tried on top of it added latency/complexity without a clear win.
-# Terminal-only status output, same as goalkeeper.py - no live-view HTTP
-# server (that's real per-step overhead: JPEG-encoding and serving a
-# frame every loop iteration), use cam_control.py separately if a live
-# view is needed for tuning/aiming.
-
-FRAME_WIDTH = 320
-FRAME_HEIGHT = 240
-
-# Berserk attacker: rotate (not strafe) to face the ball, faster than a
-# cautious turn, and charge forward the moment it's roughly pointed at it
-# rather than waiting to precisely center first. If it sees green, it
-# goes for it. Priority order, checked every step:
-#   1. Recover from being pinned against a wall (overrides everything -
-#      no point charging harder into whatever it's already stuck on)
-#   2. Don't go into the goal
-#   3. Evade an incoming rear threat
-#   4. Find/charge the ball (default behavior)
-
-# Looser than a cautious approach - charge forward once roughly pointed
-# at the ball instead of precisely centering first.
-CENTERED_TOLERANCE_DEG = 15
-
-# Faster than a cautious turn/approach (movement.py's default duty cycle
-# is 60) - snap toward the ball and close distance aggressively.
-ROTATE_SPEED = 75
-CHARGE_SPEED = 75
-
-# Duty cycle % while spinning to search when the ball isn't visible at
-# all - slower than ROTATE_SPEED/CHARGE_SPEED so a frame doesn't blur
-# past the ball and miss it while blindly spinning with nothing to lock
-# onto yet.
-SEARCH_SPEED = 35
-
-# The wall is low enough that background well outside the field (chairs,
-# bags, anything else green) is visible above it in frame - that's most
-# of the "noise" HSV was picking up. Exclude everything above this row
-# from ball detection entirely (see _ball_roi). PLACEHOLDER - tune
-# against where the wall top/background boundary actually sits in frame.
-BALL_ROI_Y_START = int(FRAME_HEIGHT * 0.35)
-
-# If the wall mask covers this much of the frame, treat it as pinned
-# against the wall - see the pin-recovery comment below.
-WALL_COVERAGE_THRESHOLD = 0.80
-
-# Pinned against the wall (stuck pushing straight into it) - back off
-# briefly, then strafe toward whichever side the ball was last seen on
-# instead of just backing straight out and re-charging the same straight
-# line into it again. Approaching from an angle after backing off is more
-# likely to actually clear whatever it's pinned against.
-PIN_BACKUP_S = 0.3
-PIN_STRAFE_S = 0.5
-PIN_STRAFE_SPEED = 55
-
-# The ultrasonic sensor is mounted at the REAR - it watches for something
-# closing in from behind, not a front obstruction. It can't say which
-# side a rear threat is on, and strafing wouldn't increase distance from
-# something behind us anyway - push forward instead, which does.
-REAR_THREAT_DISTANCE_CM = 15
-EVADE_SPEED = 60
-
-# How wide the detected goal gap needs to be (as a fraction of frame width)
-# before treating it as "close enough to stop" - matches how big the
-# opening looks right before the goal mouth.
-GOAL_GAP_CLOSE_WIDTH_FRACTION = 0.5
-
-# If the camera read fails this many times in a row, assume it's actually
-# disconnected (not just a one-off dropped frame) and try to reopen it.
-CAMERA_RECONNECT_AFTER = 20
-CAMERA_RECONNECT_RETRY_DELAY = 1.0
-
-# Start button (pulled up, wired to GND when pressed)
-BTN_PIN = 21
-WAIT_FOR_BUTTON = False  # no button wired up right now - set True once it is
 
 
-# movement/movement.py's set_wheels() flips the H-bridge direction pins
-# directly with no braking step - reversing straight from one direction to
-# its exact opposite (forward<->backward) at full duty cycle spikes
-# current/back-EMF across all 4 motors at once hard enough to brown out
-# the Pi's power rail, which can reset the Wi-Fi chip (or the whole Pi)
-# and looks exactly like a dropped SSH session. _safe_move forces one
-# coast-to-a-stop step before any such reversal instead of flipping
-# directly - costs at most one extra step's worth of delay. (rotate_to()
-# is not covered here - it already ends with its own stop(), but a
-# reversal *inside* a single rotate_to call, or between a raw
-# rotate_right/left and a following rotate_to, isn't guarded; lower risk
-# in practice since search sweeps are slow and turns are usually small.)
-_OPPOSITES = {
-    "forward": "backward", "backward": "forward",
-    "strafe_left": "strafe_right", "strafe_right": "strafe_left",
-}
-
-
-def _stop(drive, search_state):
-    drive.stop()
-    search_state["last_move"] = "stop"
-
-
-def _safe_move(drive, search_state, move, speed=None):
-    # Returns True if the move actually executed, False if it braked
-    # instead (caller should report that and just retry next step).
-    if _OPPOSITES.get(search_state.get("last_move")) == move:
-        _stop(drive, search_state)
-        return False
-    getattr(drive, move)(speed=speed)
-    search_state["last_move"] = move
-    return True
-
-
-def _ball_roi(mask):
-    # Zeroes out rows above BALL_ROI_Y_START (a copy - never mutates the
-    # shared mask other checks use) so ball_center() only ever sees the
-    # floor region. Zeroing instead of cropping keeps returned coordinates
-    # valid against the original frame, no offset math needed.
-    roi = mask.copy()
-    roi[:BALL_ROI_Y_START, :] = 0
-    return roi
-
-
-def open_camera():
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Error: Could not open webcam.")
-        return None
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-    return cap
-
-
-def chase_step(cap, drive, search_state=None):
-    if search_state is None:
-        search_state = {}
-
-    ret, frame = cap.read()
-    if not ret:
-        drive.stop()
-        return "Camera read failed"
-
-    masks = get_masks(frame)
-    center = ball_center(_ball_roi(masks["ball"]))
-    if center is not None:
-        # Remembered even mid-pin/evade so the strafe-from-an-angle
-        # recovery below knows which side to go around toward.
-        search_state["last_ball_angle"] = ball_angle_offset(center[0], frame.shape[1])
-
-    # --- Priority 1: recover from being pinned against a wall ----------
-    # Instead of just backing straight out and re-charging the same
-    # straight line into it, back off briefly then strafe toward
-    # whichever side the ball was last seen on - approaching from an
-    # angle is more likely to actually clear whatever it's stuck on.
-    pin_phase = search_state.get("pin_phase")
-    if pin_phase is not None:
-        elapsed = time.time() - search_state["pin_start"]
-        if pin_phase == "backward":
-            if elapsed < PIN_BACKUP_S:
-                _safe_move(drive, search_state, "backward")
-                return f"Pinned - backing off ({elapsed:.1f}s)"
-            search_state["pin_phase"] = "strafe"
-            search_state["pin_start"] = time.time()
-            elapsed = 0.0
-        if elapsed < PIN_STRAFE_S:
-            move = "strafe_left" if search_state.get("last_ball_angle", 0) < 0 else "strafe_right"
-            if _safe_move(drive, search_state, move, PIN_STRAFE_SPEED):
-                return f"Pinned - repositioning from the side ({elapsed:.1f}s)"
-            return f"Pinned - braking before repositioning ({elapsed:.1f}s)"
-        search_state.pop("pin_phase", None)
-        search_state.pop("pin_start", None)
-        return "Unpinned - resuming attack"
-
-    wall_fraction = float((masks["wall"] > 0).mean())
-    if wall_fraction >= WALL_COVERAGE_THRESHOLD:
-        search_state["pin_phase"] = "backward"
-        search_state["pin_start"] = time.time()
-        if _safe_move(drive, search_state, "backward"):
-            return f"Wall fills {wall_fraction * 100:.0f}% of view - pinned, backing off"
-        return f"Wall fills {wall_fraction * 100:.0f}% of view - braking before backing off"
-
-    # --- Priority 2: don't go into the goal -----------------------------
-    gap = find_goal_gap(masks["wall"])
-    close_by_width = gap is not None and gap["width_px"] >= GOAL_GAP_CLOSE_WIDTH_FRACTION * frame.shape[1]
-    if close_by_width:
-        if _safe_move(drive, search_state, "backward"):
-            return "Near goal - backing out"
-        return "Near goal - braking before backing out"
-
-    if gap is not None and center is not None:
-        gap_left = gap["center_x"] - gap["width_px"] / 2
-        gap_right = gap["center_x"] + gap["width_px"] / 2
-        if gap_left <= center[0] <= gap_right:
-            # The ball itself is sitting inside the goal opening - don't
-            # chase it in.
-            if _safe_move(drive, search_state, "backward"):
-                return "Ball is in the goal opening - backing out"
-            return "Ball is in the goal opening - braking before backing out"
-
-    # --- Priority 3: evade an incoming rear threat ----------------------
-    distance = drive.get_distance()
-    rear_threat = distance is not None and distance < REAR_THREAT_DISTANCE_CM
-    if rear_threat:
-        # Rear-facing ultrasonic - something's closing in from behind. It
-        # can't say which side, and strafing wouldn't increase distance
-        # from a rear threat anyway - push forward instead, which does.
-        if _safe_move(drive, search_state, "forward", EVADE_SPEED):
-            return f"Rear threat at {distance:.0f}cm - pushing forward"
-        return f"Rear threat at {distance:.0f}cm - braking before pushing forward"
-
-    # --- Priority 4: go berserk on the ball ------------------------------
-    if center is None:
-        # No green in view at all - spin fast until some shows up.
-        drive.rotate_right(speed=SEARCH_SPEED)
-        search_state["last_move"] = "rotate"  # not forward/backward - clears stale linear-move tracking
-        return "Searching (spinning fast)..."
-
-    angle = ball_angle_offset(center[0], frame.shape[1])
-    if abs(angle) > CENTERED_TOLERANCE_DEG:
-        # Snap toward it - continuous fast rotation each step rather than
-        # a slow, precise blocking turn.
-        if angle > 0:
-            drive.rotate_right(speed=ROTATE_SPEED)
-        else:
-            drive.rotate_left(speed=ROTATE_SPEED)
-        search_state["last_move"] = "rotate"
-        return f"Ball at {angle:+5.1f} deg - snapping toward it"
-
-    if _safe_move(drive, search_state, "forward", CHARGE_SPEED):
-        return f"Ball roughly ahead ({angle:+5.1f} deg) - CHARGE"
-    return f"Ball roughly ahead ({angle:+5.1f} deg) - braking before charge"
-
-
-def _safe_print(*args, **kwargs):
-    # If stdout is gone (e.g. an SSH session dropped), printing raises
-    # BrokenPipeError/OSError - that's fine to ignore, the driving logic
-    # doesn't need anyone watching to keep working.
+def get_key(timeout=0.1):
+    # Non-blocking single keypress read from the terminal (no Enter needed)
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
     try:
-        print(*args, **kwargs)
-    except (BrokenPipeError, OSError):
-        pass
+        tty.setcbreak(fd)
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if ready:
+            return sys.stdin.read(1)
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
-def chase_loop(cap, drive, on_reconnect=None):
-    consecutive_failures = 0
-    search_state = {}
-    while True:
-        start = time.time()
-        status = chase_step(cap, drive, search_state=search_state)
-        elapsed_ms = (time.time() - start) * 1000
+class Timer:
+    """Starts on the first drive command, pauses/resumes with Halt, and
+    stops for good on quit (X or Ctrl+C)."""
 
-        if status == "Camera read failed":
-            consecutive_failures += 1
-            if consecutive_failures >= CAMERA_RECONNECT_AFTER:
-                _safe_print(f"\r{'Camera lost - reconnecting...':<60}", end="", flush=True)
-                cap.release()
-                time.sleep(CAMERA_RECONNECT_RETRY_DELAY)
-                reopened = open_camera()
-                if reopened is not None:
-                    cap = reopened
-                    consecutive_failures = 0
-                    if on_reconnect is not None:
-                        on_reconnect(cap)
-                continue
-        else:
-            consecutive_failures = 0
+    def __init__(self):
+        self._segment_start = None  # time.time() when the current run began, None if not running
+        self._elapsed = 0.0         # accumulated seconds from finished segments
 
-        # Timing appended here (rather than baked into chase_step's return
-        # value) so it can be correlated against real robot movement: if
-        # this is, say, 150ms/step and the robot covers real ground in
-        # that time, every command is being issued against an
-        # already-stale picture of the world by the time it's acted on.
-        _safe_print(f"\r{status} [{elapsed_ms:.0f}ms/step]{'':<20}", end="", flush=True)
+    def start_if_needed(self):
+        if self._segment_start is None and self._elapsed == 0.0:
+            self._segment_start = time.time()
+
+    def pause(self):
+        if self._segment_start is not None:
+            self._elapsed += time.time() - self._segment_start
+            self._segment_start = None
+
+    def resume(self):
+        if self._segment_start is None and self._elapsed > 0.0:
+            self._segment_start = time.time()
+
+    def stop(self):
+        self.pause()
+
+    def elapsed(self):
+        if self._segment_start is not None:
+            return self._elapsed + (time.time() - self._segment_start)
+        return self._elapsed
 
 
-# Keep running if the SSH session drops - without this, losing the
-# connection sends SIGHUP and the default reaction is to just exit.
-signal.signal(signal.SIGHUP, signal.SIG_IGN)
-
-GPIO.setmode(GPIO.BCM)
-GPIO.setwarnings(False)
-if WAIT_FOR_BUTTON:
-    GPIO.setup(BTN_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+def print_status(action, drive, timer, distance):
+    x, y, heading = drive.pose()
+    dist_str = f"{distance:5.1f}cm" if distance is not None else " --- "
+    print(f"\r{action:<28} t={timer.elapsed():6.1f}s x={x:7.1f}cm y={y:7.1f}cm heading={heading:5.1f}° dist={dist_str}   ", end="", flush=True)
 
 
 def main():
     drive = GuidedDrive()
-    cap = None
+    timer = Timer()
+    print("W/S forward/back, A/D strafe, Q/E rotate, SPACE stop, X to quit.")
+    print("1/2/3/4 = spin FL/FR/RL/RR alone, for wiring calibration.")
+    print("B = about-face (rotate 180 from current heading).")
+    print("T = turn by a typed angle (+ = right/CW, - = left/CCW).")
+    print("R = reset tracked position to (0, 0), heading 0.")
+    print("+/- = adjust speed.")
+    print("H = HALT (locks out other keys until H is pressed again).")
+    print("Timer starts on the first drive command, pauses on Halt, stops on quit.")
+    print("Ultrasonic distance is read and shown continuously.")
+    action = "Ready"
+    halted = False
     try:
-        if WAIT_FOR_BUTTON:
-            print("Ready. Press the button to start...")
-            while True:
-                if GPIO.input(BTN_PIN) == GPIO.LOW:
-                    print("Button pressed - starting...")
+        while True:
+            key = get_key(0.1)
+            if key is not None:
+                key = key.lower()
+                if key == "h":
+                    halted = not halted
+                    drive.stop()
+                    if halted:
+                        timer.pause()
+                        action = "HALTED (press H to resume)"
+                    else:
+                        timer.resume()
+                        action = "Resumed"
+                elif key == "x":
+                    print("\nQuitting...")
                     break
-                time.sleep(0.05)
-
-        cap = open_camera()
-        if cap is None:
-            return
-
-        def _track_cap(new_cap):
-            nonlocal cap
-            cap = new_cap
-
-        print("Berserk attacker. Rotates fast to face the ball and charges. Ctrl+C to stop.")
-        chase_loop(cap, drive, on_reconnect=_track_cap)
-
+                elif halted:
+                    pass  # ignore every other key while halted
+                elif key == "w":
+                    drive.forward()
+                    timer.start_if_needed()
+                    action = "Forward"
+                elif key == "s":
+                    drive.backward()
+                    timer.start_if_needed()
+                    action = "Backward"
+                elif key == "a":
+                    drive.strafe_left()
+                    timer.start_if_needed()
+                    action = "Strafe left"
+                elif key == "d":
+                    drive.strafe_right()
+                    timer.start_if_needed()
+                    action = "Strafe right"
+                elif key == "q":
+                    drive.rotate_left()
+                    timer.start_if_needed()
+                    action = "Rotate left"
+                elif key == "e":
+                    drive.rotate_right()
+                    timer.start_if_needed()
+                    action = "Rotate right"
+                elif key == "1":
+                    drive.test_wheel("fl")
+                    action = "Testing FL"
+                elif key == "2":
+                    drive.test_wheel("fr")
+                    action = "Testing FR"
+                elif key == "3":
+                    drive.test_wheel("rl")
+                    action = "Testing RL"
+                elif key == "4":
+                    drive.test_wheel("rr")
+                    action = "Testing RR"
+                elif key == "b":
+                    drive.about_face()
+                    timer.start_if_needed()
+                    action = "About-face"
+                elif key == "t":
+                    try:
+                        degrees = float(input("\nTurn by how many degrees (+ right, - left): "))
+                    except ValueError:
+                        action = "Turn cancelled (not a number)"
+                    else:
+                        target = (drive.pose()[2] + degrees) % 360
+                        drive.rotate_to(target)
+                        timer.start_if_needed()
+                        action = f"Turned {degrees:+.0f}°"
+                elif key == "r":
+                    drive.reset_position()
+                    action = "Position reset"
+                elif key in ("+", "="):
+                    speed, strafe_speed = drive.adjust_speed(5)
+                    action = f"Speed {speed:.0f}/{strafe_speed:.0f}"
+                elif key == "-":
+                    speed, strafe_speed = drive.adjust_speed(-5)
+                    action = f"Speed {speed:.0f}/{strafe_speed:.0f}"
+                elif key == " ":
+                    drive.stop()
+                    action = "Stop"
+            distance = drive.get_distance()
+            print_status(action, drive, timer, distance)
     except KeyboardInterrupt:
         print("\nProgram stopped by user.")
-
     finally:
+        timer.stop()
+        print(f"\nTotal drive time: {timer.elapsed():.1f}s")
         print("Cleaning up GPIO resources...")
-        drive.stop()
         drive.cleanup()
-        if cap is not None:
-            cap.release()
         print("Done!")
 
 
