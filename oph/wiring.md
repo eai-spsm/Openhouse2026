@@ -6,3 +6,6 @@ groudn ultrasonic gnd L
 GPIO  10 Trig
 GPIO  9 Echo
 
+Motor 
+Red Even
+Black odd
