@@ -51,10 +51,14 @@ class Timer:
         return self._elapsed
 
 
-def print_status(action, drive, timer, distance):
+def fmt_cm(value):
+    return f"{value:5.1f}" if value is not None else "  ---"
+
+
+def print_status(action, drive, timer, distances):
     x, y, heading = drive.pose()
-    dist_str = f"{distance:5.1f}cm" if distance is not None else " --- "
-    print(f"\r{action:<28} t={timer.elapsed():6.1f}s x={x:7.1f}cm y={y:7.1f}cm heading={heading:5.1f}° dist={dist_str}   ", end="", flush=True)
+    dist_str = f"F{fmt_cm(distances['front'])} L{fmt_cm(distances['left'])} R{fmt_cm(distances['right'])}cm"
+    print(f"\r{action:<28} t={timer.elapsed():6.1f}s x={x:7.1f}cm y={y:7.1f}cm heading={heading:5.1f}° {dist_str}   ", end="", flush=True)
 
 
 def main():
@@ -68,7 +72,7 @@ def main():
     print("+/- = adjust speed.")
     print("H = HALT (locks out other keys until H is pressed again).")
     print("Timer starts on the first drive command, pauses on Halt, stops on quit.")
-    print("Ultrasonic distance is read and shown continuously.")
+    print("Three ultrasonic distances (F front, L left, R right) are read and shown continuously.")
     action = "Ready"
     halted = False
     try:
@@ -152,8 +156,8 @@ def main():
                 elif key == " ":
                     drive.stop()
                     action = "Stop"
-            distance = drive.get_distance()
-            print_status(action, drive, timer, distance)
+            distances = drive.get_distances()
+            print_status(action, drive, timer, distances)
     except KeyboardInterrupt:
         print("\nProgram stopped by user.")
     finally:

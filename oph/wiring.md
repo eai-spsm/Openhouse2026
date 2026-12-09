@@ -32,3 +32,15 @@ press 1 front left
 4 back right
 
 2 (front right) and 4 (back right) spin backward - 1 and 3 spin forward correctly.
+
+Ultrasonic sensors (BCM numbers, header pin in brackets)
+Ultrasonic 1 front: Trig GPIO 10 (19), Echo GPIO 9 (21), GND header pin 9
+Ultrasonic 2 right: Trig GPIO 2 (3), Echo GPIO 3 (5), GND header pin 14
+Ultrasonic 3 left: Trig GPIO 27 (13), Echo GPIO 17 (11), GND header pin 20
+All three VCC: header pin 2 (5V), one wire split into three
+
+Echo is 5V from the sensor: every Echo needs a voltage divider before the Pi pin.
+GPIO 2 and 3 have fixed 1.8k pull-ups to 3.3V (they are the I2C pins), so a 1k/2k
+divider on GPIO 3 reads LOW at about 0.9V, close to the Pi limit. Use about 330 ohm
+from Echo to the pin and 680 ohm from the pin to ground there (calculated, not
+measured). Keep I2C off in raspi-config.

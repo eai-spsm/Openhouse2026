@@ -19,9 +19,17 @@ IN6 = 23
 IN7 = 18
 IN8 = 15
 
-# Ultrasonic (HC-SR04)
-TRIG = 10
-ECHO = 9
+# Ultrasonic (HC-SR04), three of them: name -> (TRIG, ECHO), BCM numbers.
+# Ultrasonic 1 = front, 2 = right, 3 = left.
+# GPIO 2 and 3 are the I2C pins (fixed 1.8k pull-ups to 3.3V): keep I2C off in
+# raspi-config, and use a small ECHO divider on GPIO 3 (see oph/wiring.md).
+SENSORS = {
+    "front": (10, 9),    # ultrasonic 1
+    "right": (2, 3),     # ultrasonic 2
+    "left": (27, 17),    # ultrasonic 3
+}
+TRIG, ECHO = SENSORS["front"]  # the old single-sensor names
+SENSOR_GAP_S = 0.03  # quiet time between sensors, so one does not hear another's echo
 
 DEFAULT_SPEED = 60  # duty cycle %
 # Strafing runs each board's two channels in opposite directions at once,
@@ -84,9 +92,10 @@ class MecanumDrive:
         GPIO.setup(IN6, GPIO.OUT)
         GPIO.setup(IN7, GPIO.OUT)
         GPIO.setup(IN8, GPIO.OUT)
-        GPIO.setup(TRIG, GPIO.OUT)
-        GPIO.setup(ECHO, GPIO.IN)
-        GPIO.output(TRIG, GPIO.LOW)
+        for trig, echo in SENSORS.values():
+            GPIO.setup(trig, GPIO.OUT)
+            GPIO.setup(echo, GPIO.IN)
+            GPIO.output(trig, GPIO.LOW)
 
         self._pwm = {
             "fl": GPIO.PWM(ENA_L, 1000),
@@ -204,29 +213,42 @@ class MecanumDrive:
 
     # -- ultrasonic ------------------------------------------------------
 
-    def get_distance(self):
-        # Returns distance in cm, or None if the sensor timed out
+    def get_distance(self, sensor="front"):
+        # Returns distance in cm from one sensor ("front", "right" or "left"),
+        # or None if it timed out
+        trig, echo = SENSORS[sensor]
         try:
-            GPIO.output(TRIG, GPIO.HIGH)
+            GPIO.output(trig, GPIO.HIGH)
             time.sleep(0.00001)
-            GPIO.output(TRIG, GPIO.LOW)
+            GPIO.output(trig, GPIO.LOW)
 
-            timeout = time.time() + 0.04
-            while GPIO.input(ECHO) == GPIO.LOW:
+            pulse_start = time.time()
+            timeout = pulse_start + 0.04
+            while GPIO.input(echo) == GPIO.LOW:
                 pulse_start = time.time()
                 if pulse_start > timeout:
                     return None
 
+            pulse_end = pulse_start
             timeout = time.time() + 0.04
-            while GPIO.input(ECHO) == GPIO.HIGH:
+            while GPIO.input(echo) == GPIO.HIGH:
                 pulse_end = time.time()
                 if pulse_end > timeout:
                     return None
 
             return (pulse_end - pulse_start) * 34300 / 2
         except Exception as e:
-            print(f"Ultrasonic Read Error: {e}")
+            print(f"Ultrasonic Read Error ({sensor}): {e}")
             return None
+
+    def get_distances(self):
+        # All three sensors, one after another: {"front": cm, "right": cm, "left": cm}
+        # (a value is None when that sensor timed out). Takes about 0.1 s.
+        out = {}
+        for name in SENSORS:
+            out[name] = self.get_distance(name)
+            time.sleep(SENSOR_GAP_S)
+        return out
 
     # -- cleanup -----------------------------------------------------------
 

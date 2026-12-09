@@ -1,12 +1,12 @@
 # Openhouse 2026 — Maze Navigation Demo
 
-Raspberry Pi 4 mecanum-drive robot built for the school open house: a visitor drives the robot by hand (WASD) through a maze, using the live ultrasonic distance readout as their only sense of "how close is the wall in front of me" to find their way out.
+Raspberry Pi 4 mecanum-drive robot built for the school open house: a visitor drives the robot by hand (WASD) through a maze, using the live readout of three ultrasonic sensors (front, left, right) as their only sense of "how close are the walls" to find their way out.
 
 See [oph/wiring.md](oph/wiring.md) for the current pin-by-pin wiring and [docs/CALIBRATION_REPORT.md](docs/CALIBRATION_REPORT.md) for the wheel-direction/trim tuning history.
 
 ## The game
 
-A visitor sits at the keyboard (SSH'd into the Pi, or a terminal on it directly) and drives the robot through a physical maze using WASD + rotate keys. There's no camera, no autonomous driving, no scoring logic — the robot just reports its live ultrasonic distance reading (and tracked position/heading) on screen, and the visitor has to use that single number to feel their way out without bumping the walls. Run it with:
+A visitor sits at the keyboard (SSH'd into the Pi, or a terminal on it directly) and drives the robot through a physical maze using WASD + rotate keys. There's no camera, no autonomous driving, no scoring logic — the robot just reports its live ultrasonic distance reading (and tracked position/heading) on screen, and the visitor has to use those three numbers to feel their way out without bumping the walls. Run it with:
 
 ```bash
 python3 main.py
@@ -19,7 +19,7 @@ python3 main.py
 - Raspberry Pi 4
 - 2x motor driver boards (L298N-style), one for each side
 - 4x DC motors (2 left, 2 right)
-- HC-SR04 ultrasonic distance sensor
+- 3x HC-SR04 ultrasonic distance sensors: 1 front, 2 right, 3 left
 - 2S lithium-ion battery pack
 
 Orientation: battery = North (front), Raspberry Pi = South (back).
@@ -42,8 +42,14 @@ See [oph/wiring.md](oph/wiring.md) for the authoritative BCM pin list (kept in s
 | R motor IN2 | 23 |
 | R motor IN3 | 18 |
 | R motor IN4 | 15 |
-| TRIG | 10 |
-| ECHO | 9 |
+| Ultrasonic 1 (front) TRIG | 10 |
+| Ultrasonic 1 (front) ECHO | 9 |
+| Ultrasonic 2 (right) TRIG | 2 |
+| Ultrasonic 2 (right) ECHO | 3 |
+| Ultrasonic 3 (left) TRIG | 27 |
+| Ultrasonic 3 (left) ECHO | 17 |
+
+The three sensors share one 5V wire (header pin 2, split three ways) and use separate ground pins (9, 14 and 20). GPIO 2 and 3 are the I2C pins, so keep I2C off, and see [oph/wiring.md](oph/wiring.md) for the ECHO divider values.
 
 ## Software setup
 
@@ -79,7 +85,7 @@ openhouse/
 
 - **`movement/`** — the `MecanumDrive` class: all motor pin setup, calibration constants (`WHEEL_INVERT`, `WHEEL_TRIM`, speeds), and movement methods (`forward`, `backward`, `strafe_left/right`, `rotate_left/right`, `stop`, `test_wheel`, `get_distance`). Every movement method takes an optional `speed=` to override the default duty cycle for that call. **Soft-start**: `set_wheels()` tracks each wheel's last commanded direction and, whenever a wheel is starting from stopped or reversing, ramps its duty cycle up over `SOFT_START_STEPS` steps (~150ms) instead of jumping straight to it — tapers the motor's inrush current, which was enough to brown out the shared battery rail on this robot's shared-pack power setup. A wheel already spinning the same direction just gets its duty updated instantly, so this doesn't add latency to normal continuous driving.
 - **`guidance/`** — position/heading tracking. `Navigator` is pure dead-reckoning math (no GPIO, starts at `(0, 0)` facing heading `0`, X = right of start, Y = ahead of start, heading in degrees clockwise). `GuidedDrive` wraps `MecanumDrive` + `Navigator` so calling a movement method (`forward()`, `rotate_right()`, etc.) both drives the motors and updates the estimated pose — call `.pose()` any time to get `(x_cm, y_cm, heading_deg)`. **No wheel encoders on this robot**, so this is open-loop and drifts (wheel slip, uneven floor, approximate speed constants) — good for "roughly where am I", not precision navigation.
-- **`main.py`** — the open house maze game: reads WASD/etc. from the terminal, drives via `GuidedDrive`, and continuously prints the live ultrasonic distance (`get_distance()`) alongside tracked position/heading — this one number is the visitor's only real feedback for finding their way through the maze.
+- **`main.py`** — the open house maze game: reads WASD/etc. from the terminal, drives via `GuidedDrive`, and continuously prints the three live ultrasonic distances (`get_distances()`: F front, L left, R right) alongside tracked position/heading — these numbers are the visitor's only real feedback for finding their way through the maze.
 - **`default_control.py`** — the same keyboard control loop without the ultrasonic readout, kept for wiring/calibration testing.
 
 ## Running

@@ -108,8 +108,11 @@ class GuidedDrive:
     def test_wheel(self, name):
         self.drive.test_wheel(name)
 
-    def get_distance(self):
-        return self.drive.get_distance()
+    def get_distance(self, sensor="front"):
+        return self.drive.get_distance(sensor)
+
+    def get_distances(self):
+        return self.drive.get_distances()
 
     def pose(self):
         return self.nav.pose()
